@@ -4,13 +4,72 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 
 import uvicorn
 import docker
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI()
+# --- Docker Configuration (via environment variables) ---
+DOCKER_HOST = os.getenv("DOCKER_HOST")
+DOCKER_PORT = os.getenv("DOCKER_PORT")
+DOCKER_PROTOCOL = os.getenv("DOCKER_PROTOCOL", "unix")
+DOCKER_VERSION = os.getenv("DOCKER_VERSION")
+CA_PUBLIC = os.getenv("CA_PUBLIC")
+CLIENT_CERT = os.getenv("CLIENT_CERT")
+CLIENT_KEY = os.getenv("CLIENT_KEY")
+
+
+def get_docker_client() -> docker.DockerClient:
+    """Build a Docker client supporting Unix socket, plain TCP, or TCP+TLS."""
+    try:
+        if DOCKER_HOST and DOCKER_PROTOCOL == "tcp":
+            tls_config = None
+            if CA_PUBLIC and CLIENT_CERT and CLIENT_KEY:
+                tls_config = docker.tls.TLSConfig(
+                    ca_cert=CA_PUBLIC,
+                    client_cert=(CLIENT_CERT, CLIENT_KEY),
+                    verify=True,
+                )
+            else:
+                print("Warning: TCP mode but TLS certs not provided — connecting without TLS.")
+            base_url = f"tcp://{DOCKER_HOST}:{DOCKER_PORT}"
+            return docker.DockerClient(
+                base_url=base_url,
+                tls=tls_config,
+                version=DOCKER_VERSION,
+            )
+        else:
+            # Default: local Unix socket  (docker.from_env() honours DOCKER_HOST too)
+            return docker.from_env()
+    except Exception as e:
+        print(f"Error initialising Docker client: {e}")
+        raise
+
+
+app = FastAPI(title="Code Executor")
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Verify Docker connectivity and pre-pull all language images."""
+    try:
+        client = get_docker_client()
+        info = client.info()
+        print(f"✅ Connected to Docker: {info.get('Name')} (Version: {info.get('ServerVersion')})")
+        for lang, config in LANGUAGES.items():
+            image_name = config["image"]
+            print(f"📦 Ensuring image '{image_name}' ({lang}) is available...")
+            try:
+                client.images.pull(image_name)
+                print(f"✅ {image_name} ready.")
+            except Exception as pull_err:
+                print(f"⚠️  Could not pull {image_name}: {pull_err}")
+        client.close()
+    except Exception as e:
+        print(f"❌ Docker startup error: {e}")
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,8 +120,8 @@ async def health():
     return {"status": "ok"}
 
 
-@app.websocket("/ws/run")
-async def ws_run(websocket: WebSocket):
+@app.websocket("/ws/{client_id}")
+async def ws_run(websocket: WebSocket, client_id: str):
     await websocket.accept()
 
     process = None
@@ -110,7 +169,7 @@ async def ws_run(websocket: WebSocket):
             DOCKER_BINARY, "run",
             "--rm",
             "-i",                          # keep stdin open
-            "--name", f"cr-{lang}-{os.getpid()}-{id(websocket)}",
+            "--name", f"cr-{lang}-{uuid.uuid4().hex[:12]}",
             "--network", "none",           # no network access
             "--memory", "256m",            # memory cap
             "--cpus", "0.5",               # cpu cap (cleaner than quota/period)
